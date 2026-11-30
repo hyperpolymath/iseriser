@@ -53,7 +53,9 @@ while IFS= read -r -d '' file; do
       # A signature may declare several names at once ("a, b : T").
       if (match(s, /^[^ \t:,]+([ \t]*,[ \t]*[^ \t:,]+)*[ \t]*:/) && substr(s, RLENGTH + 1, 1) != ":") {
         k = split(substr(s, 1, RLENGTH - 1), parts, ",")
-        if (k > 1 && parts[1] ~ /^[({]/) k = 0  # a binder such as (x, y : T)
+        # A binder such as (x, y : T) or {x, y : T} opens a bracket that the
+        # first name does not close; a whole operator name such as (+++) does.
+        if (k > 1 && (parts[1] ~ /^\{/ || (parts[1] ~ /^\(/ && parts[1] !~ /\)[ \t]*$/))) k = 0
         for (i = 1; i <= k; i++) {
           n = parts[i]; gsub(/^[ \t]+|[ \t]+$/, "", n)
           if (n != "" && (n !~ /^\(/ || n ~ /\)$/)) print n
