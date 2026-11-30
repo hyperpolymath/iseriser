@@ -125,9 +125,9 @@ jobs:
               continue
             fi
             fields=$(perl -pe 's/(^|[ \t])--[^\n]*/$1/g' "$ipkg")
-            decls=$(printf '%s\n' "$fields" | grep -cE '^[[:space:]]*(opts|options)[[:space:]]*=' || true)
+            decls=$(awk '/^[[:space:]]*(opts|options)[[:space:]]*=/ { n++ } END { print n + 0 }' <<<"$fields")
             if [ "$decls" != 1 ] \
-              || ! printf '%s\n' "$fields" | grep -Eq '^[[:space:]]*(opts|options)[[:space:]]*=[[:space:]]*"--total"[[:space:]]*$'; then
+              || ! grep -Eq '^[[:space:]]*(opts|options)[[:space:]]*=[[:space:]]*"--total"[[:space:]]*$' <<<"$fields"; then
               echo "::error::$ipkg must have exactly one opts line, set to opts = \"--total\""
               fail=1
               continue
