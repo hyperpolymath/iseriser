@@ -38,7 +38,8 @@ while IFS= read -r -d '' file; do
   case ${file##*/} in
     Foreign.idr|Types.idr) ;;
     *)
-      if grep -qE '^[[:space:]]*%foreign' "$file"; then
+      # Anywhere on a code line: a modifier may come first ("export %foreign").
+      if awk '!/^[[:space:]]*(--|\|\|\|)/ && index($0, "%foreign") { f = 1 } END { exit !f }' "$file"; then
         echo "$dir/$file: %foreign outside Foreign.idr/Types.idr"
         fail=1
       fi ;;
@@ -49,9 +50,14 @@ while IFS= read -r -d '' file; do
     {
       while (match(s, /^(public|export|private|total|partial|covering|0|1)[ \t]+/))
         s = substr(s, RLENGTH + 1)
-      if (match(s, /^[^ \t:]+[ \t]*:/) && substr(s, RLENGTH + 1, 1) != ":") {
-        n = substr(s, 1, RLENGTH - 1); sub(/[ \t]+$/, "", n)
-        if (n !~ /^\(/ || n ~ /\)$/) print n
+      # A signature may declare several names at once ("a, b : T").
+      if (match(s, /^[^ \t:,]+([ \t]*,[ \t]*[^ \t:,]+)*[ \t]*:/) && substr(s, RLENGTH + 1, 1) != ":") {
+        k = split(substr(s, 1, RLENGTH - 1), parts, ",")
+        if (k > 1 && parts[1] ~ /^[({]/) k = 0  # a binder such as (x, y : T)
+        for (i = 1; i <= k; i++) {
+          n = parts[i]; gsub(/^[ \t]+|[ \t]+$/, "", n)
+          if (n != "" && (n !~ /^\(/ || n ~ /\)$/)) print n
+        }
       }
     }' "$file" | sort -u)
   [ -n "$names" ] || continue
