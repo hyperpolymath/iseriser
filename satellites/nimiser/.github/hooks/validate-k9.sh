@@ -87,15 +87,75 @@ path_ignored() {
     return 1
 }
 
+# True when the ' at offset $2 of $1 opens a YAML single-quoted scalar.
+# Such a scalar can only start where a value starts: at the start of the
+# line (after indentation), after `:`, after a `-` or `?` indicator, or
+# after a flow indicator `[`, `{` or `,`. An apostrophe inside a plain
+# scalar (`build-'label`, `build 'label`) is text.
+plain_quote_opens() {
+    local input="$1" i="$2" prev before last
+    (( i == 0 )) && return 0
+    prev="${input:i-1:1}"
+    [[ "$prev" == [\[\{,] ]] && return 0
+    [[ "$prev" == [[:space:]] ]] || return 1
+    before="${input:0:i}"
+    before="${before%"${before##*[![:space:]]}"}"
+    [[ -z "$before" ]] && return 0
+    last="${before: -1}"
+    [[ "$last" == [:\[\{,] ]] && return 0
+    if [[ "$last" == [-?] ]]; then
+        (( ${#before} == 1 )) && return 0
+        [[ "${before: -2:1}" == [[:space:]\[\{,] ]] && return 0
+    fi
+    return 1
+}
+
 # Remove K9/YAML/Nickel line comments while preserving hashes inside
-# double-quoted strings. SPDX detection deliberately continues to use the raw
-# file because its marker is itself a comment.
+# double-quoted strings and Nickel multiline strings (m%"..."%). A multiline
+# string can span lines, so STRIP_MULTI_PCT carries it from one call to the
+# next, as MASK_MULTI_PCT does for the masker. SPDX detection deliberately
+# continues to use the raw file because its marker is itself a comment.
 strip_k9_comment() {
-    local input="$1" output="" char
-    local in_double=false escaped=false i
+    local input="$1" dialect="${2:-ncl}" output="" char
+    local in_double=false in_single=false escaped=false i
+    local multi="${STRIP_MULTI_PCT:-0}" closer="\""
+    for (( i = 0; i < multi; i++ )); do closer+="%"; done
     for ((i = 0; i < ${#input}; i++)); do
         char="${input:i:1}"
-        if [[ "$escaped" == "true" ]]; then
+        if (( multi > 0 )); then
+            if [[ "${input:i:${#closer}}" == "$closer" ]]; then
+                output+="$closer"
+                i=$((i + ${#closer} - 1))
+                multi=0
+            else
+                output+="$char"
+            fi
+            continue
+        fi
+        if [[ "$dialect" == "ncl" && "$in_double" == "false" && "$char" == "m" ]] \
+           && [[ "${input:i+1}" =~ ^(%+)\" ]] \
+           && [[ $i -eq 0 || "${input:i-1:1}" != [A-Za-z0-9_] ]]; then
+            multi=${#BASH_REMATCH[1]}
+            closer="\"${BASH_REMATCH[1]}"
+            output+="m${BASH_REMATCH[0]}"
+            i=$((i + ${#BASH_REMATCH[0]}))
+            continue
+        fi
+        if [[ "$in_single" == "true" ]]; then
+            # Plain dialect only: a YAML single-quoted scalar, where '' is
+            # an escaped quote and # is text.
+            output+="$char"
+            if [[ "$char" == "'" && "${input:i+1:1}" == "'" ]]; then
+                output+="'"
+                i=$((i + 1))
+            elif [[ "$char" == "'" ]]; then
+                in_single=false
+            fi
+        elif [[ "$dialect" == "plain" && "$in_double" == "false" && "$char" == "'" ]] \
+             && plain_quote_opens "$input" "$i"; then
+            output+="$char"
+            in_single=true
+        elif [[ "$escaped" == "true" ]]; then
             output+="$char"
             escaped=false
         elif [[ "$in_double" == "true" && "$char" == "\\" ]]; then
@@ -114,13 +174,16 @@ strip_k9_comment() {
             output+="$char"
         fi
     done
+    STRIP_MULTI_PCT=$multi
     printf '%s\n' "$output"
 }
 
 comment_free_file() {
-    local file="$1" line
+    local file="$1" line dialect=ncl
+    [[ "$file" == *.k9.ncl ]] || dialect=plain
+    STRIP_MULTI_PCT=0
     while IFS= read -r line || [[ -n "$line" ]]; do
-        strip_k9_comment "$line"
+        strip_k9_comment "$line" "$dialect"
     done < "$file"
 }
 
@@ -131,17 +194,40 @@ comment_free_file() {
 # The masked line keeps every character in place (each masked character
 # becomes one space), so an offset found in it is valid in the original.
 # In the plain dialect a YAML single-quoted scalar is masked as well: it
-# starts with a ' at the start of a value (after `:`, `-`, `,`, `[`, `{`
-# or at the start of the line) and `''` inside it is an escaped quote. In
-# the Nickel dialect a ' is an enum tag ('Hunt) and stays visible.
+# starts with a ' at the start of a value (see plain_quote_opens), and
+# `''` inside it is an escaped quote. In the Nickel dialect a ' is an enum tag ('Hunt) and stays visible.
 #
 # The result is left in REPLY rather than printed, so callers that mask
 # every line of a file do not pay for a subshell per line.
 mask_k9_quoted_into_reply() {
-    local input="$1" dialect="${2:-ncl}" output="" char prev=""
+    local input="$1" dialect="${2:-ncl}" output="" char
     local in_double=false in_single=false escaped=false i
+    # A Nickel multiline string (m%"..."%, with any number of %) can span
+    # lines. MASK_MULTI_PCT carries it from one line to the next: it is the
+    # number of % in the opener while one is open, 0 otherwise.
+    local multi="${MASK_MULTI_PCT:-0}" closer="\""
+    for (( i = 0; i < multi; i++ )); do closer+="%"; done
     for ((i = 0; i < ${#input}; i++)); do
         char="${input:i:1}"
+        if (( multi > 0 )); then
+            if [[ "${input:i:${#closer}}" == "$closer" ]]; then
+                output+="$closer"
+                i=$((i + ${#closer} - 1))
+                multi=0
+            else
+                output+=" "
+            fi
+            continue
+        fi
+        if [[ "$dialect" == "ncl" && "$in_double" == "false" && "$char" == "m" ]] \
+           && [[ "${input:i+1}" =~ ^(%+)\" ]] \
+           && [[ $i -eq 0 || "${input:i-1:1}" != [A-Za-z0-9_] ]]; then
+            multi=${#BASH_REMATCH[1]}
+            closer="\"${BASH_REMATCH[1]}"
+            output+="m${BASH_REMATCH[0]}"
+            i=$((i + ${#BASH_REMATCH[0]}))
+            continue
+        fi
         if [[ "$in_double" == "true" ]]; then
             if [[ "$escaped" == "true" ]]; then
                 output+=" "
@@ -169,16 +255,16 @@ mask_k9_quoted_into_reply() {
             output+="$char"
             in_double=true
         elif [[ "$dialect" == "plain" && "$char" == "'" ]] \
-             && [[ -z "$prev" || "$prev" == ":" || "$prev" == "-" || "$prev" == "," || "$prev" == "[" || "$prev" == "{" ]]; then
+             && plain_quote_opens "$input" "$i"; then
+            # A YAML single-quoted scalar starts a value (see
+            # plain_quote_opens); an apostrophe inside a plain scalar is text.
             output+="$char"
             in_single=true
         else
             output+="$char"
         fi
-        if [[ "$in_double" == "false" && "$in_single" == "false" && "$char" != [[:space:]] ]]; then
-            prev="$char"
-        fi
     done
+    MASK_MULTI_PCT=$multi
     REPLY="$output"
 }
 
@@ -198,6 +284,7 @@ k9_dialect() {
 structural_syntax_file() {
     local file="$1" line dialect
     dialect="$(k9_dialect "$file")"
+    MASK_MULTI_PCT=0
     while IFS= read -r line || [[ -n "$line" ]]; do
         mask_k9_quoted_into_reply "$line" "$dialect"
         printf '%s\n' "$REPLY"
@@ -269,31 +356,54 @@ record_security_level() {
     seen_level_lines+=("$2")
 }
 
-# True while a brace block is still open at the end of $1 (already
-# quote-masked), starting from depth $2. Once the depth falls to 0 the block
-# has closed, and a later `{` (another record) does not reopen it.
-brace_block_open() {
-    local s="$1" depth="$2" i ch
+# Walk a quote-masked text and report whether its end lies inside a policy
+# block. $2 is the depth still open in a policy carried in from earlier
+# lines (0 when none). Every `policy = {` opener counts, not only the first
+# on a line, and a policy ends at its own closing brace, so neither a
+# sibling record opened after it nor a nested record inside it decides
+# the scope. Sets POLICY_OPEN (true/false) and POLICY_DEPTH, the depth
+# still open inside the policy at the end of the text.
+policy_scope() {
+    # `close` is the depth the open policy returns to when it ends. It can
+    # be negative (enclosing records may close earlier on the line), so
+    # whether a policy is open is kept in its own flag.
+    local s="$1" depth="$2" open=false close=0 i ch rest
+    (( depth > 0 )) && open=true
     for (( i = 0; i < ${#s}; i++ )); do
         ch="${s:i:1}"
+        if [[ "$open" == "false" && "$ch" == "p" ]] \
+           && [[ $i -eq 0 || "${s:i-1:1}" == [[:space:]\{,] ]]; then
+            rest="${s:i}"
+            if [[ "$rest" =~ ^policy[[:space:]]*=[[:space:]]*\{ ]]; then
+                open=true
+                close=$depth
+                i=$(( i + ${#BASH_REMATCH[0]} - 2 ))
+                continue
+            fi
+        fi
         if [[ "$ch" == "{" ]]; then
             depth=$(( depth + 1 ))
         elif [[ "$ch" == "}" ]]; then
             depth=$(( depth - 1 ))
-            (( depth > 0 )) || return 1
+            if [[ "$open" == "true" ]] && (( depth <= close )); then
+                open=false
+            fi
         fi
     done
-    (( depth > 0 ))
+    if [[ "$open" == "true" ]]; then
+        POLICY_OPEN=true
+        POLICY_DEPTH=$(( depth - close ))
+    else
+        POLICY_OPEN=false
+        POLICY_DEPTH=0
+    fi
 }
 
 normalise_level() {
+    # $1 is the value alone, as captured after its key: a `=` or `:` inside
+    # it is part of the value, so `'invalid, =Yard'` stays invalid.
     local raw="$1"
     # Remove surrounding quotes, tick prefix ('Kennel -> Kennel), whitespace
-    if [[ "$raw" == *"="* ]]; then
-        raw="${raw#*=}"          # Remove everything before =
-    else
-        raw="${raw#*:}"          # Plain dialect: remove everything before :
-    fi
     raw="${raw//\"/}"            # Remove double quotes
     raw="${raw//\'/}"            # Remove single quotes (Nickel tick)
     raw="${raw%%#*}"             # Remove inline comments
@@ -353,7 +463,7 @@ validate_k9() {
             has_marker=true
         elif grep -Eq '^[[:space:]]*magic_number[[:space:]]*=[[:space:]]*"K9!"' <<< "$syntax_content"; then
             has_marker=true
-        elif grep -Eq '(K9Pedigree|pedigree_schema)([[:space:]]*&|[[:space:]]*\{)|[&|][[:space:]]*(.*\.)?(K9Pedigree|pedigree_schema)' <<< "$structural_content"; then
+        elif grep -Eq '(K9Pedigree|pedigree_schema)([[:space:]]*&|[[:space:]]*\{)|[&|][[:space:]]*(.*\.)?(K9Pedigree|pedigree_schema)([^A-Za-z0-9_]|$)' <<< "$structural_content"; then
             has_marker=true
         elif grep -Eq 'import[[:space:]]*"[^"]*(pedigree|\.k9)\.ncl"' <<< "$syntax_content"; then
             has_marker=true
@@ -399,7 +509,6 @@ validate_k9() {
     local has_signature_field=false
     local -a seen_levels=()
     local -a seen_level_lines=()
-    local in_policy=false
     local policy_depth=0
 
     # One quote-masked line per syntax line, built once (see
@@ -412,21 +521,9 @@ validate_k9() {
         line_num=$((line_num + 1))
         local masked="${masked_lines[line_num - 1]-}"
 
-        # A policy block opens here. Its depth is counted from the opener's
-        # `{` onwards, not from the whole line: an enclosing record opened
-        # earlier on the same line (`pedigree = { ..., policy = {`) must not
-        # keep the policy open after its own `}` and turn a later
-        # pedigree-level trust_level into a policy level.
-        local policy_carried="$in_policy" policy_depth_at_start=$policy_depth
-        local policy_open_at=-1
-        if [[ "$in_policy" == "false" ]] \
-           && [[ "$masked" =~ (^|[[:space:]\{,])policy[[:space:]]*=[[:space:]]*\{ ]]; then
-            local policy_opener="${BASH_REMATCH[0]}"
-            local policy_before="${masked%%"$policy_opener"*}"
-            policy_open_at=$(( ${#policy_before} + ${#policy_opener} - 1 ))
-            in_policy=true
-            policy_depth=0
-        fi
+        # Policy scope at the start of this line: the depth still open in a
+        # policy carried in from an earlier line, 0 when none.
+        local policy_depth_at_start=$policy_depth
 
         # Pedigree construct, Nickel forms: direct, let-bound, schema
         # application (`K9Pedigree { ... }`), or schema merge. Matched on the
@@ -435,7 +532,7 @@ validate_k9() {
         if [[ "$masked" =~ ^[[:space:]]*(let[[:space:]]+)?[A-Za-z_]*pedigree[[:space:]]*= ]] \
            || [[ "$masked" =~ (K9Pedigree|pedigree_schema)[[:space:]]*\{ ]] \
            || [[ "$masked" =~ (K9Pedigree|pedigree_schema)[[:space:]]*\& ]] \
-           || [[ "$masked" =~ [\&\|][[:space:]]*([A-Za-z_][A-Za-z0-9_]*\.)*(K9Pedigree|pedigree_schema) ]]; then
+           || [[ "$masked" =~ [\&\|][[:space:]]*([A-Za-z_][A-Za-z0-9_]*\.)*(K9Pedigree|pedigree_schema)([^A-Za-z0-9_]|$) ]]; then
             has_pedigree=true
         fi
 
@@ -491,7 +588,7 @@ validate_k9() {
             if [[ "$scan_o" =~ $value_re ]]; then
                 has_security_level=true
                 has_primary_security_level=true
-                security_level_value="$(normalise_level "${level_key}${BASH_REMATCH[0]}")"
+                security_level_value="$(normalise_level "${BASH_REMATCH[0]}")"
                 security_level_line=$line_num
                 record_security_level "$security_level_value" "$line_num"
             fi
@@ -520,24 +617,12 @@ validate_k9() {
             # whole line: a pedigree-level trust_level written before a
             # same-line `policy = {` opener, or after the policy's closing
             # brace, is descriptive metadata.
-            local tl_in_policy=false tl_span=""
-            if [[ "$policy_carried" == "true" ]]; then
-                tl_span="$tl_before"
-                if brace_block_open "$tl_span" "$policy_depth_at_start"; then
-                    tl_in_policy=true
-                fi
-            elif (( policy_open_at >= 0 && ${#tl_before} > policy_open_at )); then
-                tl_span="${tl_before:policy_open_at}"
-                if brace_block_open "$tl_span" 0; then
-                    tl_in_policy=true
-                fi
-            fi
-            if [[ "$tl_in_policy" == "true" ]] \
-               || [[ "$tl_before" =~ (^|[^A-Za-z0-9_])policy[[:space:]]*\.[[:space:]]*$ ]] \
-               || [[ "$tl_before" =~ (^|[[:space:]\{,])policy[[:space:]]*=[[:space:]]*\{[^\}]*$ ]]; then
+            policy_scope "$tl_before" "$policy_depth_at_start"
+            if [[ "$POLICY_OPEN" == "true" ]] \
+               || [[ "$tl_before" =~ (^|[^A-Za-z0-9_])policy[[:space:]]*\.[[:space:]]*$ ]]; then
                 if [[ "$tscan_o" =~ $value_re ]]; then
                     has_security_level=true
-                    security_level_value="$(normalise_level "${tl_key}${BASH_REMATCH[0]}")"
+                    security_level_value="$(normalise_level "${BASH_REMATCH[0]}")"
                     security_level_line=$line_num
                     record_security_level "$security_level_value" "$line_num"
                 fi
@@ -545,26 +630,16 @@ validate_k9() {
         done
 
         # Signature fields
-        if [[ "$line" =~ (^|[[:space:]\{,])(signature|signature_required)[[:space:]]*[=:] ]]; then
+        # Read from the quote-masked line, so `note: 'see signature: x'` is
+        # text and not a signature field.
+        if [[ "$masked" =~ (^|[[:space:]\{,])(signature|signature_required)[[:space:]]*[=:] ]]; then
             has_signature_field=true
         fi
 
-        if [[ "$in_policy" == "true" ]]; then
-            # Count braces outside quoted strings only: `description = "}"`
-            # must not end the policy block early and hide a later
-            # trust_level.
-            local structural="$masked"
-            if (( policy_open_at >= 0 )); then
-                structural="${structural:policy_open_at}"
-            fi
-            local without_open="${structural//\{/}"
-            local without_close="${structural//\}/}"
-            policy_depth=$((policy_depth + ${#structural} - ${#without_open} - ${#structural} + ${#without_close}))
-            if (( policy_depth <= 0 )); then
-                in_policy=false
-                policy_depth=0
-            fi
-        fi
+        # Count braces outside quoted strings only: `description = "}"`
+        # must not end a policy block early and hide a later trust_level.
+        policy_scope "$masked" "$policy_depth_at_start"
+        policy_depth=$POLICY_DEPTH
     done <<< "$syntax_content"
 
     if [[ "$has_pedigree" == "false" ]]; then
