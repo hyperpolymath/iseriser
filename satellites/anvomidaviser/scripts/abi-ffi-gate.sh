@@ -103,7 +103,7 @@ while IFS= read -r block; do
         done | sort -u || true
   )"
   [[ -n "$variants" ]] || continue
-  if printf '%s\n' "$variants" | grep -qx 'ok=0'; then
+  if grep -qx 'ok=0' <<<"$variants"; then
     count="$(printf '%s\n' "$variants" | wc -l)"
     if [[ "$count" -gt "$best" ]]; then
       best="$count"
