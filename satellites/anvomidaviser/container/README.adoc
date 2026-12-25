@@ -155,7 +155,7 @@ For k9-svc managed deployments:
 [source,bash]
 ----
 # Validate the deployment component
-nickel typecheck container/deploy.k9.ncl
+tail -n +2 container/deploy.k9.ncl | nickel typecheck   # the leading K9! marker is not Nickel syntax; strip it first
 
 # Deploy (requires Hunt-level authorisation)
 k9-svc deploy container/deploy.k9.ncl --env production
